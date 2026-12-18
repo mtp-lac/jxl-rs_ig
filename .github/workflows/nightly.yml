@@ -90,7 +90,7 @@ jobs:
       - name: Point jxl dependency at resolved upstream SHA
         shell: bash
         run: |
-          sed "s|^jxl = .*|jxl = { git = \"https://github.com/libjxl/jxl-rs\", rev = \"${{ needs.prepare.outputs.upstream_sha }}\" }|" Cargo.toml > Cargo.toml.tmp
+          sed "s|^jxl = .*|jxl = { git = \"https://github.com/libjxl/jxl-rs\", rev = \"${{ needs.prepare.outputs.upstream_sha }}\", features = [\"allow-decoding-invalid-files\"] }|" Cargo.toml > Cargo.toml.tmp
           mv Cargo.toml.tmp Cargo.toml
           grep '^jxl' Cargo.toml
           cargo update -p jxl
@@ -99,13 +99,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run nightly unit tests
-        run: cargo test --features upstream-jxl-icc-target,upstream-jxl-downsample
+        run: cargo test --features upstream-jxl-icc-target,upstream-jxl-downsample,upstream-jxl-invalid-files
 
       - name: Build nightly (release)
-        run: cargo build --release --features upstream-jxl-icc-target,upstream-jxl-downsample
+        run: cargo build --release --features upstream-jxl-icc-target,upstream-jxl-downsample,upstream-jxl-invalid-files
 
       - name: Plugin smoke test
-        run: cargo run --release --manifest-path tests/Cargo.toml
+        run: cargo run --release --manifest-path tests/Cargo.toml --features legacy-gradient-retry
 
       - name: Upload platform artifact
         uses: actions/upload-artifact@v4

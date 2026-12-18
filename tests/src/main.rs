@@ -4,6 +4,58 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 const PIXEL_BGRA8: i32 = 1;
 
+/// Host log messages captured for assertions (the plugin reports the
+/// legacy-gradient retry through the host log).
+static LOG_MESSAGES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn retry_log_count() -> usize {
+    LOG_MESSAGES
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.contains("retrying once with libjxl legacy gradient workaround"))
+        .count()
+}
+
+#[cfg_attr(not(feature = "legacy-gradient-retry"), allow(dead_code))]
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Minimal standard-alphabet base64 decoder for text-carried fixtures.
+fn decode_base64(text: &str) -> Vec<u8> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits = 0;
+    for &c in text.as_bytes() {
+        if c == b'=' {
+            break;
+        }
+        let Some(v) = val(c) else { continue };
+        acc = (acc << 6) | v;
+        nbits += 6;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push((acc >> nbits) as u8);
+        }
+    }
+    out
+}
+
 #[repr(i32)]
 #[derive(Debug, PartialEq, Eq)]
 enum IGStatus {
@@ -212,7 +264,10 @@ fn main() {
         LOG_COUNT.fetch_add(1, Ordering::Relaxed);
         if !msg.data.is_null() && msg.length > 0 {
             let slice = unsafe { std::slice::from_raw_parts(msg.data, msg.length as usize) };
-            let _ = String::from_utf16_lossy(slice);
+            LOG_MESSAGES
+                .lock()
+                .unwrap()
+                .push(String::from_utf16_lossy(slice));
         }
     }
     let cancel_token = (&CANCEL_FLAG as *const AtomicI32) as *mut c_void;
@@ -710,6 +765,180 @@ fn main() {
         &[0x00, 0x00, 0x00, 0xFF]
     );
     unsafe { free_fn(&mut post_buf) };
+
+    // 10. Legacy gradient retry (libjxl <= 0.12 gradient-only files, libjxl/jxl-rs#1134)
+    // Fixture: 5120x12 lossless float32 depth strip written by libjxl 0.12
+    // (PR #1135's repro, kleinicke/jxl-rs@10249e6), stored base64; the decoded
+    // bytes are 19,944 long with sha256
+    // b6f8df171d61e13c70c0799abebbd675f976074f4bb648d8ce553cb1153aad0a.
+    // Expected BGRA8 output was derived from a reference decode against
+    // upstream jxl-rs at the merged workaround (f32 output matches djxl 0.12:
+    // FNV-1a 0x12afa16bd5fd208f over f32 bits, 11,955 finite samples).
+    let legacy_bytes = decode_base64(include_str!(
+        "../fixtures/legacy_gradient_property_f32.jxl.b64"
+    ));
+    assert_eq!(legacy_bytes.len(), 19_944);
+    let legacy_path =
+        std::env::temp_dir().join(format!("jxl_codec_legacy_gradient_test_{pid}.jxl"));
+    std::fs::write(&legacy_path, &legacy_bytes).expect("write legacy gradient test file");
+    let wide_legacy = to_wide(legacy_path.to_str().unwrap());
+    let legacy_ref = IGStringRef {
+        data: wide_legacy.as_ptr(),
+        length: wide_legacy.len() as i32,
+    };
+
+    // Metadata loading stops at BasicInfo and succeeds in both configs.
+    let mut legacy_info = IGImageInfo::default();
+    assert_eq!(
+        unsafe {
+            (codec.load_metadata.unwrap())(legacy_ref, &mut legacy_info, std::ptr::null_mut())
+        },
+        IGStatus::OK as i32
+    );
+    assert_eq!(legacy_info.width, 5120);
+    assert_eq!(legacy_info.height, 12);
+
+    let retry_logs_before = retry_log_count();
+    let mut legacy_buf = IGPixelBuffer::default();
+    let legacy_status = unsafe {
+        (codec.decode_static_raster.unwrap())(legacy_ref, 0, &mut legacy_buf, std::ptr::null_mut())
+    };
+    #[cfg(feature = "legacy-gradient-retry")]
+    {
+        assert_eq!(legacy_status, IGStatus::OK as i32);
+        assert_eq!(legacy_buf.width, 5120);
+        assert_eq!(legacy_buf.height, 12);
+        assert_eq!(legacy_buf.stride, 5120 * 4);
+        assert_eq!(legacy_buf.pixel_format, PIXEL_BGRA8);
+        assert!(!legacy_buf.data.is_null());
+        let px = unsafe {
+            std::slice::from_raw_parts(
+                legacy_buf.data,
+                (legacy_buf.height * legacy_buf.stride) as usize,
+            )
+        };
+        assert_eq!(fnv1a(px), 0x3d26_be19_e474_a547);
+        assert_eq!(&px[0..4], &[0, 0, 0, 255]);
+        let spot = 1827 * 4;
+        assert_eq!(&px[spot..spot + 4], &[41, 41, 41, 255]);
+        let spot = 1836 * 4;
+        assert_eq!(&px[spot..spot + 4], &[43, 42, 43, 255]);
+        unsafe { free_fn(&mut legacy_buf) };
+        assert_eq!(
+            retry_log_count() - retry_logs_before,
+            1,
+            "legacy gradient retry must engage exactly once"
+        );
+    }
+    #[cfg(not(feature = "legacy-gradient-retry"))]
+    {
+        assert_eq!(legacy_status, IGStatus::DecodeFailed as i32);
+        assert!(legacy_buf.data.is_null());
+        assert_eq!(retry_log_count() - retry_logs_before, 0);
+    }
+
+    // Scaled decode exercises downsample-shift reapplication on the retry
+    // decoder: 5120x12 into a 1024x1024 box fits to 1024x2 (native shift 2,
+    // then software downscale).
+    let retry_logs_before = retry_log_count();
+    let mut legacy_scaled = IGPixelBuffer::default();
+    let legacy_scaled_status = unsafe {
+        scaled_fn(
+            legacy_ref,
+            0,
+            1024,
+            1024,
+            &mut legacy_scaled,
+            std::ptr::null_mut(),
+        )
+    };
+    #[cfg(feature = "legacy-gradient-retry")]
+    {
+        assert_eq!(legacy_scaled_status, IGStatus::OK as i32);
+        assert_eq!(legacy_scaled.width, 1024);
+        assert_eq!(legacy_scaled.height, 2);
+        assert_eq!(legacy_scaled.pixel_format, PIXEL_BGRA8);
+        let px = unsafe {
+            std::slice::from_raw_parts(
+                legacy_scaled.data,
+                (legacy_scaled.height * legacy_scaled.stride) as usize,
+            )
+        };
+        assert!(px.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        assert!(px.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]));
+        unsafe { free_fn(&mut legacy_scaled) };
+        assert_eq!(
+            retry_log_count() - retry_logs_before,
+            1,
+            "legacy gradient retry must engage exactly once (scaled)"
+        );
+    }
+    #[cfg(not(feature = "legacy-gradient-retry"))]
+    {
+        assert_eq!(legacy_scaled_status, IGStatus::DecodeFailed as i32);
+        assert!(legacy_scaled.data.is_null());
+        assert_eq!(retry_log_count() - retry_logs_before, 0);
+    }
+
+    // Negative control: one flipped byte (offset 10000) still fails with
+    // SectionTooShort even with the workaround on, so the retry engages once
+    // and the final status is unchanged.
+    let mut corrupted = legacy_bytes.clone();
+    corrupted[10_000] ^= 0xFF;
+    let corrupt_path =
+        std::env::temp_dir().join(format!("jxl_codec_legacy_corrupt_test_{pid}.jxl"));
+    std::fs::write(&corrupt_path, &corrupted).expect("write corrupted legacy test file");
+    let wide_corrupt = to_wide(corrupt_path.to_str().unwrap());
+    let corrupt_ref = IGStringRef {
+        data: wide_corrupt.as_ptr(),
+        length: wide_corrupt.len() as i32,
+    };
+    let retry_logs_before = retry_log_count();
+    let mut corrupt_buf = IGPixelBuffer::default();
+    let corrupt_status = unsafe {
+        (codec.decode_static_raster.unwrap())(
+            corrupt_ref,
+            0,
+            &mut corrupt_buf,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(corrupt_status, IGStatus::DecodeFailed as i32);
+    assert!(corrupt_buf.data.is_null());
+    #[cfg(feature = "legacy-gradient-retry")]
+    assert_eq!(
+        retry_log_count() - retry_logs_before,
+        1,
+        "retry must engage once and still fail on the corrupted fixture"
+    );
+    #[cfg(not(feature = "legacy-gradient-retry"))]
+    assert_eq!(retry_log_count() - retry_logs_before, 0);
+
+    // Conforming control: an ordinary file decodes on the first pass and the
+    // retry never engages.
+    let retry_logs_before = retry_log_count();
+    let mut conforming_buf = IGPixelBuffer::default();
+    assert_eq!(
+        unsafe {
+            (codec.decode_static_raster.unwrap())(
+                path_ref,
+                0,
+                &mut conforming_buf,
+                std::ptr::null_mut(),
+            )
+        },
+        IGStatus::OK as i32
+    );
+    unsafe { free_fn(&mut conforming_buf) };
+    assert_eq!(
+        retry_log_count() - retry_logs_before,
+        0,
+        "retry must not engage for a conforming file"
+    );
+
+    let _ = std::fs::remove_file(&legacy_path);
+    let _ = std::fs::remove_file(&corrupt_path);
+    println!("Legacy gradient retry checks passed");
 
     // Silence unused variants check while keeping ABI status enum complete
     let _ = (

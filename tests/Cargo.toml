@@ -3,5 +3,11 @@ name = "test_jxl_plugin"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+# Set when the plugin library under test was built with the
+# `upstream-jxl-invalid-files` feature (nightly CI): the legacy-gradient
+# fixture must then decode via the one-shot retry instead of failing.
+legacy-gradient-retry = []
+
 [dependencies]
 libloading = "0.8"
