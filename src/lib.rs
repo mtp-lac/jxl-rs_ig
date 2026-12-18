@@ -1239,6 +1239,38 @@ impl Drop for PooledDecoder {
     }
 }
 
+/// A decoder driving one decode session: the pooled decoder used for the
+/// first attempt, or a dedicated decoder built for the legacy-gradient
+/// retry. Decoder options are fixed at `JxlDecoder::new` and `reset()`
+/// retains them, so the retry cannot reuse a pooled decoder; its dedicated
+/// decoder is dropped (never pooled) when the session ends.
+enum SessionDecoder {
+    Pooled(PooledDecoder),
+    #[cfg(feature = "upstream-jxl-invalid-files")]
+    Dedicated(JxlDecoder),
+}
+
+impl Deref for SessionDecoder {
+    type Target = JxlDecoder;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            SessionDecoder::Pooled(decoder) => decoder,
+            #[cfg(feature = "upstream-jxl-invalid-files")]
+            SessionDecoder::Dedicated(decoder) => decoder,
+        }
+    }
+}
+
+impl DerefMut for SessionDecoder {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            SessionDecoder::Pooled(decoder) => decoder,
+            #[cfg(feature = "upstream-jxl-invalid-files")]
+            SessionDecoder::Dedicated(decoder) => decoder,
+        }
+    }
+}
+
 struct PluginState {
     plugin: Box<IGPluginApi>,
     codec: Box<IGCodecApi>,
@@ -1522,6 +1554,43 @@ fn is_standard_srgb_encoding(enc: &JxlColorEncoding) -> bool {
     )
 }
 
+/// Internal decode outcome. `Retryable` marks a frame failure the
+/// legacy-gradient retry may recover (nightly feature only); everything else
+/// is a final host status. Without the feature the retryable variant does not
+/// exist and every failure maps to a status exactly as before.
+enum DecodeError {
+    Status(IGStatus),
+    #[cfg(feature = "upstream-jxl-invalid-files")]
+    Retryable,
+}
+
+impl DecodeError {
+    fn into_status(self) -> IGStatus {
+        match self {
+            DecodeError::Status(status) => status,
+            // The retry already ran (or does not apply on this path); a
+            // SectionTooShort that survives it is a plain decode failure.
+            #[cfg(feature = "upstream-jxl-invalid-files")]
+            DecodeError::Retryable => DECODE_FAILED,
+        }
+    }
+}
+
+impl From<IGStatus> for DecodeError {
+    fn from(status: IGStatus) -> Self {
+        DecodeError::Status(status)
+    }
+}
+
+/// True when a frame failure may be recovered by retrying with libjxl's
+/// legacy gradient-property workaround (libjxl/jxl-rs#1134): the file was
+/// written by libjxl <= 0.12 and fails with `SectionTooShort`. Cancellation,
+/// OOM, and I/O failures are distinct variants and never retry.
+#[cfg(feature = "upstream-jxl-invalid-files")]
+fn is_legacy_retryable(err: &JxlError) -> bool {
+    matches!(err, JxlError::SectionTooShort)
+}
+
 fn map_jxl_err(err: JxlError, input: &FileInput, cancel: *mut c_void) -> IGStatus {
     if input.reader.was_canceled || canceled(cancel) {
         return CANCELED;
@@ -1647,7 +1716,7 @@ fn decode_full_frame(
     spec: FrameSpec,
     runner: &mut DecodeRunner,
     cancel: *mut c_void,
-) -> Result<(), IGStatus> {
+) -> Result<(), DecodeError> {
     input.set_decode_mode();
     if decoder
         .set_pixel_format(bgra8_pixel_format(spec.extra_channels))
@@ -1657,14 +1726,14 @@ fn decode_full_frame(
             LOG_ERROR,
             "jxl_codec: failed to configure BGRA8 pixel format",
         );
-        return Err(DECODE_FAILED);
+        return Err(DECODE_FAILED.into());
     }
     let bytes_per_row = spec.width.checked_mul(4).ok_or(DECODE_FAILED)?;
     let mut out_buf = [pixels.as_output_buffer(spec.height, bytes_per_row)?];
     let mut frame_complete = false;
     loop {
         if canceled(cancel) {
-            return Err(CANCELED);
+            return Err(CANCELED.into());
         }
         match decoder.process(input, Some(&mut out_buf), Some(runner)) {
             Ok(Event::FrameHeader) => {}
@@ -1679,7 +1748,7 @@ fn decode_full_frame(
                         LOG_ERROR,
                         "jxl_codec: unexpected EOF while decoding JXL frame",
                     );
-                    return Err(DECODE_FAILED);
+                    return Err(DECODE_FAILED.into());
                 }
             }
             Ok(Event::BasicInfo) => {
@@ -1687,24 +1756,35 @@ fn decode_full_frame(
                     LOG_ERROR,
                     "jxl_codec: unexpected duplicate BasicInfo event during frame decode",
                 );
-                return Err(DECODE_FAILED);
+                return Err(DECODE_FAILED.into());
             }
             Err(err) => {
                 if runner.was_canceled() {
-                    return Err(CANCELED);
+                    return Err(CANCELED.into());
                 }
-                return Err(map_jxl_err(err, input, cancel));
+                #[cfg(feature = "upstream-jxl-invalid-files")]
+                if is_legacy_retryable(&err)
+                    && !canceled(cancel)
+                    && !input.reader.was_canceled
+                    && !input.reader.io_err
+                {
+                    // Not logged as final: the caller may retry once with
+                    // the legacy gradient workaround (libjxl <= 0.12 files
+                    // fail exactly this way; see libjxl/jxl-rs#1134).
+                    return Err(DecodeError::Retryable);
+                }
+                return Err(map_jxl_err(err, input, cancel).into());
             }
         }
     }
     if canceled(cancel) {
-        return Err(CANCELED);
+        return Err(CANCELED.into());
     }
     if frame_complete {
         Ok(())
     } else {
         log_host(LOG_ERROR, "jxl_codec: JXL stream completed without a frame");
-        Err(DECODE_FAILED)
+        Err(DECODE_FAILED.into())
     }
 }
 
@@ -1797,33 +1877,47 @@ fn choose_host_budget_shift(src_w: usize, src_h: usize) -> u8 {
     3
 }
 
+/// Applies the native downsampling shift to a decoder, returning the
+/// decoder's resulting frame size when the shift took effect.
 #[cfg(feature = "upstream-jxl-downsample")]
-fn apply_native_downsample(
-    decoder: &mut PooledDecoder,
+fn apply_downsampling_shift(
+    decoder: &mut JxlDecoder,
     width: usize,
     height: usize,
     shift: u8,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     if shift > 0 && decoder.set_downsampling_shift(shift).is_ok() {
         let (dec_w, dec_h) = decoder
             .basic_info()
             .map(|b| b.size)
             .unwrap_or((width, height));
         if dec_w > 0 && dec_h > 0 {
-            decoder.set_recycle(dec_w.saturating_mul(dec_h) <= DECODER_POOL_MAX_PIXELS);
-            return (dec_w, dec_h);
+            return Some((dec_w, dec_h));
         }
     }
-    (width, height)
+    None
 }
 
 #[cfg(not(feature = "upstream-jxl-downsample"))]
+fn apply_downsampling_shift(
+    _decoder: &mut JxlDecoder,
+    _width: usize,
+    _height: usize,
+    _shift: u8,
+) -> Option<(usize, usize)> {
+    None
+}
+
 fn apply_native_downsample(
-    _decoder: &mut PooledDecoder,
+    decoder: &mut PooledDecoder,
     width: usize,
     height: usize,
-    _shift: u8,
+    shift: u8,
 ) -> (usize, usize) {
+    if let Some((dec_w, dec_h)) = apply_downsampling_shift(decoder, width, height, shift) {
+        decoder.set_recycle(dec_w.saturating_mul(dec_h) <= DECODER_POOL_MAX_PIXELS);
+        return (dec_w, dec_h);
+    }
     (width, height)
 }
 
@@ -2269,14 +2363,19 @@ struct ScaledDecodeTarget {
     out_h: usize,
     alpha: bool,
     extra_channels: usize,
+    /// Native downsampling shift already applied to the session decoder to
+    /// reach `dec_w`/`dec_h` (0 = none). Carried so the legacy-gradient
+    /// retry can reapply the identical shift to its dedicated decoder.
+    #[cfg_attr(not(feature = "upstream-jxl-invalid-files"), allow(dead_code))]
+    shift: u8,
 }
 
 fn decode_direct_or_downscaled(
-    mut decoder: PooledDecoder,
+    mut decoder: SessionDecoder,
     input: &mut FileInput,
     target: ScaledDecodeTarget,
     cancel: *mut c_void,
-) -> Result<IGPixelBuffer, IGStatus> {
+) -> Result<IGPixelBuffer, DecodeError> {
     if target.dec_w == target.out_w && target.dec_h == target.out_h {
         let mut pixels =
             allocate_checked_frame(target.dec_w, target.dec_h, input.compressed_margin())?;
@@ -2294,7 +2393,7 @@ fn decode_direct_or_downscaled(
             cancel,
         )?;
         drop(decoder);
-        return pixels.into_pixel_buffer(target.out_w, target.out_h);
+        return Ok(pixels.into_pixel_buffer(target.out_w, target.out_h)?);
     }
 
     let out_bytes = target
@@ -2334,7 +2433,7 @@ fn decode_direct_or_downscaled(
                 target.out_w, target.out_h
             ),
         );
-        return Err(OUT_OF_MEMORY);
+        return Err(OUT_OF_MEMORY.into());
     };
     downscale_bgra8(
         ImagePlane {
@@ -2353,7 +2452,124 @@ fn decode_direct_or_downscaled(
     )?;
     drop(dec_pixels);
 
-    out_pixels.into_pixel_buffer(target.out_w, target.out_h)
+    Ok(out_pixels.into_pixel_buffer(target.out_w, target.out_h)?)
+}
+
+/// Decodes one full frame for an entry point. With the
+/// `upstream-jxl-invalid-files` feature, a `SectionTooShort` frame failure
+/// (the libjxl <= 0.12 gradient-only profile, libjxl/jxl-rs#1134) is retried
+/// exactly once with the legacy gradient workaround; without the feature
+/// this is a plain pass-through and behavior is unchanged.
+fn decode_with_legacy_retry(
+    decoder: SessionDecoder,
+    input: &mut FileInput,
+    target: ScaledDecodeTarget,
+    width: usize,
+    height: usize,
+    cancel: *mut c_void,
+) -> Result<IGPixelBuffer, IGStatus> {
+    #[cfg(not(feature = "upstream-jxl-invalid-files"))]
+    let _ = (width, height);
+    match decode_direct_or_downscaled(decoder, input, target, cancel) {
+        Ok(buf) => Ok(buf),
+        #[cfg(feature = "upstream-jxl-invalid-files")]
+        Err(DecodeError::Retryable) => {
+            log_host(
+                LOG_WARN,
+                "jxl_codec: frame decode hit SectionTooShort; retrying once with libjxl legacy gradient workaround",
+            );
+            retry_legacy_gradient_decode(input, target, width, height, cancel)
+        }
+        Err(err) => Err(err.into_status()),
+    }
+}
+
+/// One-shot retry of a `SectionTooShort` frame failure with
+/// `legacy_libjxl_gradient_property` enabled. Rewinds the input and opens a
+/// fresh session on a dedicated decoder (options are fixed at construction
+/// and pooled decoders retain theirs across `reset()`, so the pool cannot
+/// flip the workaround on). The retry decoder is dropped, never pooled.
+#[cfg(feature = "upstream-jxl-invalid-files")]
+fn retry_legacy_gradient_decode(
+    input: &mut FileInput,
+    target: ScaledDecodeTarget,
+    width: usize,
+    height: usize,
+    cancel: *mut c_void,
+) -> Result<IGPixelBuffer, IGStatus> {
+    if canceled(cancel) {
+        return Err(CANCELED);
+    }
+    input.rewind_to_start().map_err(|e| {
+        log_host(
+            LOG_ERROR,
+            &format!("jxl_codec: rewind for legacy gradient retry failed: {e}"),
+        );
+        IO_ERROR
+    })?;
+    let mut options = JxlDecoderOptions::default();
+    options.sample_limit = Some(JXL_SAMPLE_LIMIT);
+    options.alpha_mode = AlphaMode::Unpremultiplied;
+    options
+        .invalid_file_workarounds
+        .legacy_libjxl_gradient_property = true;
+    let mut decoder = JxlDecoder::new(options);
+    read_until_basic_info(&mut decoder, input, cancel)?;
+    let Some(basic) = decoder.basic_info() else {
+        log_host(
+            LOG_ERROR,
+            "jxl_codec: missing basic info on legacy gradient retry",
+        );
+        return Err(DECODE_FAILED);
+    };
+    if basic.size != (width, height) || basic.extra_channels.len() != target.extra_channels {
+        log_host(
+            LOG_ERROR,
+            &format!(
+                "jxl_codec: legacy gradient retry basic info mismatch ({}x{} + {} extra channels, expected {}x{} + {})",
+                basic.size.0,
+                basic.size.1,
+                basic.extra_channels.len(),
+                width,
+                height,
+                target.extra_channels
+            ),
+        );
+        return Err(DECODE_FAILED);
+    }
+    if decoder
+        .set_pixel_format(bgra8_pixel_format(target.extra_channels))
+        .is_err()
+    {
+        log_host(
+            LOG_ERROR,
+            "jxl_codec: failed to configure BGRA8 pixel format on legacy gradient retry",
+        );
+        return Err(DECODE_FAILED);
+    }
+    let (dec_w, dec_h) = apply_downsampling_shift(&mut decoder, width, height, target.shift)
+        .unwrap_or((width, height));
+    if (dec_w, dec_h) != (target.dec_w, target.dec_h) {
+        log_host(
+            LOG_ERROR,
+            &format!(
+                "jxl_codec: legacy gradient retry downsample mismatch ({dec_w}x{dec_h}, expected {}x{})",
+                target.dec_w, target.dec_h
+            ),
+        );
+        return Err(DECODE_FAILED);
+    }
+    match decode_direct_or_downscaled(SessionDecoder::Dedicated(decoder), input, target, cancel) {
+        Ok(buf) => Ok(buf),
+        Err(DecodeError::Retryable) => {
+            log_host(
+                LOG_ERROR,
+                "jxl_codec: decode failed: SectionTooShort persisted with legacy gradient workaround",
+            );
+            Err(DECODE_FAILED)
+        }
+        Err(err) => Err(err.into_status()),
+    }
 }
 
 unsafe extern "C" fn decode_static_raster(
@@ -2387,6 +2603,7 @@ unsafe extern "C" fn decode_static_raster(
                 out_h: session.height,
                 alpha: session.alpha,
                 extra_channels: session.extra_channels,
+                shift: 0,
             }
         } else {
             let shift = choose_host_budget_shift(session.width, session.height);
@@ -2411,6 +2628,7 @@ unsafe extern "C" fn decode_static_raster(
                     out_h: dec_h,
                     alpha: session.alpha,
                     extra_channels: session.extra_channels,
+                    shift,
                 }
             } else {
                 log_host(
@@ -2427,14 +2645,17 @@ unsafe extern "C" fn decode_static_raster(
                     out_h,
                     alpha: session.alpha,
                     extra_channels: session.extra_channels,
+                    shift,
                 }
             }
         };
 
-        let buf = match decode_direct_or_downscaled(
-            session.decoder,
+        let buf = match decode_with_legacy_retry(
+            SessionDecoder::Pooled(session.decoder),
             &mut session.input,
             target,
+            session.width,
+            session.height,
             cancel,
         ) {
             Ok(b) => b,
@@ -2498,7 +2719,7 @@ fn try_decode_preview(
         }
     };
     let mut runner = DecodeRunner::new(cancel);
-    if let Err(status) = decode_full_frame(
+    if let Err(err) = decode_full_frame(
         &mut preview_dec,
         input,
         &mut prev_buf,
@@ -2510,6 +2731,10 @@ fn try_decode_preview(
         &mut runner,
         cancel,
     ) {
+        // A retryable SectionTooShort becomes DECODE_FAILED here, which is
+        // non-terminal: the scaled entry point falls back to full decode,
+        // where the legacy-gradient retry lives.
+        let status = err.into_status();
         return if is_terminal_preview_err(status) {
             Err(status)
         } else {
@@ -2628,8 +2853,8 @@ unsafe extern "C" fn decode_static_raster_scaled(
         // Unscaled fast path: source already fits inside max_width x max_height
         // and within the 2 GiB host buffer budget.
         if dst_w == width && dst_h == height {
-            let buf = match decode_direct_or_downscaled(
-                decoder,
+            let buf = match decode_with_legacy_retry(
+                SessionDecoder::Pooled(decoder),
                 &mut input,
                 ScaledDecodeTarget {
                     dec_w: width,
@@ -2638,7 +2863,10 @@ unsafe extern "C" fn decode_static_raster_scaled(
                     out_h: height,
                     alpha,
                     extra_channels,
+                    shift: 0,
                 },
+                width,
+                height,
                 cancel,
             ) {
                 Ok(b) => b,
@@ -2699,8 +2927,8 @@ unsafe extern "C" fn decode_static_raster_scaled(
 
         let shift = choose_downsample_shift(width, height, dst_w, dst_h);
         let (dec_w, dec_h) = apply_native_downsample(&mut decoder, width, height, shift);
-        let buf = match decode_direct_or_downscaled(
-            decoder,
+        let buf = match decode_with_legacy_retry(
+            SessionDecoder::Pooled(decoder),
             &mut input,
             ScaledDecodeTarget {
                 dec_w,
@@ -2709,7 +2937,10 @@ unsafe extern "C" fn decode_static_raster_scaled(
                 out_h: dst_h,
                 alpha,
                 extra_channels,
+                shift,
             },
+            width,
+            height,
             cancel,
         ) {
             Ok(b) => b,
@@ -3066,6 +3297,21 @@ mod tests {
             map_jxl_err(JxlError::InvalidSignature, &input, std::ptr::null_mut()),
             CANCELED
         );
+    }
+
+    #[cfg(feature = "upstream-jxl-invalid-files")]
+    #[test]
+    fn legacy_retryable_classification() {
+        assert!(is_legacy_retryable(&JxlError::SectionTooShort));
+        assert!(!is_legacy_retryable(&JxlError::InvalidSignature));
+        assert!(!is_legacy_retryable(&JxlError::ImageOutOfMemory(
+            1024, 1024
+        )));
+        assert!(!is_legacy_retryable(&JxlError::IOError(
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof")
+        )));
+        assert_eq!(DecodeError::Retryable.into_status(), DECODE_FAILED);
+        assert_eq!(DecodeError::Status(IO_ERROR).into_status(), IO_ERROR);
     }
 
     #[test]
