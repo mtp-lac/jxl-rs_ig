@@ -17,7 +17,8 @@ crate-type = ["cdylib"]
 # where `JxlColorProfile::try_as_icc` takes an `intensity_target: f32` argument.
 upstream-jxl-icc-target = []
 # Enabled by nightly CI when building against upstream libjxl/jxl-rs `main`
-# with native `JxlDecoder::set_downsample_factor(0..=3)` support (post-0.8.0).
+# with native `JxlDecoder::set_downsampling_shift(0..=3)` support (post-0.8.0;
+# upstream renamed it from `set_downsample_factor`).
 upstream-jxl-downsample = []
 
 [dependencies]

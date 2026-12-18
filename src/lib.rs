@@ -1804,7 +1804,7 @@ fn apply_native_downsample(
     height: usize,
     shift: u8,
 ) -> (usize, usize) {
-    if shift > 0 && decoder.set_downsample_factor(shift).is_ok() {
+    if shift > 0 && decoder.set_downsampling_shift(shift).is_ok() {
         let (dec_w, dec_h) = decoder
             .basic_info()
             .map(|b| b.size)
