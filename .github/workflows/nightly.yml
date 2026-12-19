@@ -2,8 +2,8 @@ name: Nightly
 
 on:
   schedule:
-    # Daily at 02:00 UTC
-    - cron: '0 2 * * *'
+    # Weekly on Mondays at 02:00 UTC
+    - cron: '0 2 * * 1'
   workflow_dispatch:
 
 permissions:
